@@ -4,8 +4,8 @@ import asyncio
 import os
 import select
 import socket
-import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from .auth import AuthKeyInfo, parse_auth_key
@@ -514,35 +514,10 @@ class AsyncRateLimitlyClient:
         self.auth_info = self._client.auth_info
         self.dns_srv = self._client.dns_srv
         self.policy = self._client.policy
-        self._lock: Optional[asyncio.Lock] = None
-
-    async def _run_blocking(self, function, *args):
-        loop = asyncio.get_running_loop()
-        future = loop.create_future()
-
-        def set_result(result) -> None:
-            if not future.done():
-                future.set_result(result)
-
-        def set_exception(error: BaseException) -> None:
-            if not future.done():
-                future.set_exception(error)
-
-        def run() -> None:
-            try:
-                result = function(*args)
-            except BaseException as error:
-                loop.call_soon_threadsafe(set_exception, error)
-            else:
-                loop.call_soon_threadsafe(set_result, result)
-
-        threading.Thread(target=run, daemon=True).start()
-        return await future
-
-    def _serialization_lock(self) -> asyncio.Lock:
-        if self._lock is None:
-            self._lock = asyncio.Lock()
-        return self._lock
+        # Cancellation stops the awaiter, not an in-flight socket operation.
+        # Keep serialization with the worker that owns the blocking call.
+        self._executor = ThreadPoolExecutor(max_workers=1)
+        self._closed = False
 
     async def check_rate_limit(
         self,
@@ -550,27 +525,32 @@ class AsyncRateLimitlyClient:
         guards: Optional[Sequence[LatencyGuard]] = None,
         metrics_label: Optional[str] = None,
     ) -> Tuple[int, Optional[RateLimitResult]]:
-        async with self._serialization_lock():
-            return await self._run_blocking(
-                self._client.check_rate_limit,
-                resources,
-                guards,
-                metrics_label,
-            )
+        if self._closed:
+            return RCLIENT_ERR_CONFIG, None
+        return await asyncio.get_running_loop().run_in_executor(
+            self._executor, self._client.check_rate_limit, resources, guards, metrics_label
+        )
 
     async def report_latency(self, reports: Sequence[ServiceLatencyReport]) -> int:
-        async with self._serialization_lock():
-            return await self._run_blocking(self._client.report_latency, reports)
+        if self._closed:
+            return RCLIENT_ERR_CONFIG
+        return await asyncio.get_running_loop().run_in_executor(
+            self._executor, self._client.report_latency, reports
+        )
 
     def traffic_stats(self) -> TrafficStats:
         """Return the wrapped client's lifetime physical UDP totals."""
         return self._client.traffic_stats()
 
     def close(self) -> None:
+        """Wait for pending calls before closing their sockets."""
+        self._closed = True
+        self._executor.shutdown(wait=True)
         self._client.close()
 
     async def __aenter__(self) -> "AsyncRateLimitlyClient":
         return self
 
     async def __aexit__(self, _type, _value, _traceback) -> None:
-        self.close()
+        self._closed = True
+        await asyncio.shield(asyncio.get_running_loop().run_in_executor(None, self.close))
